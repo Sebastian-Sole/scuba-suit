@@ -1,6 +1,7 @@
 import { HeadContent, Outlet, Scripts, createRootRoute } from '@tanstack/react-router'
 import { TanStackRouterDevtoolsPanel } from '@tanstack/react-router-devtools'
 import { TanStackDevtools } from '@tanstack/react-devtools'
+import { Analytics } from '@vercel/analytics/react'
 
 import Navbar from '../components/Navbar'
 import { ThemeProvider } from '../components/ThemeProvider'
@@ -92,6 +93,7 @@ function RootComponent() {
               Geoapify
             </a>
           </footer>
+          <Analytics />
         </div>
       </NavbarProvider>
     </ThemeProvider>
