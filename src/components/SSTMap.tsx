@@ -1,12 +1,9 @@
 'use client'
 
 import { memo, useCallback, useEffect, useRef, useState } from 'react'
-import maplibregl from 'maplibre-gl'
-import 'maplibre-gl/dist/maplibre-gl.css'
-import { MapPin } from 'lucide-react'
-import { renderToString } from 'react-dom/server'
 import { MapHelpMenu } from './MapHelpMenu'
-import type { Map as MapLibreMap } from 'maplibre-gl'
+import type { MapMouseEvent } from 'maplibre-gl'
+import { Map, MapControls, MapMarker, MarkerContent, useMap } from '@/components/ui/map'
 import { useMediaQuery } from '@/hooks/useMediaQuery'
 
 export interface SSTMapProps {
@@ -19,6 +16,130 @@ export interface SSTMapProps {
   onToggleSelectionMode?: () => void
 }
 
+/**
+ * Internal child component that uses useMap() to interact with the map instance.
+ * Handles click events, panning, cursor management, and keyboard navigation.
+ */
+function MapInteractionHandler({
+  onMapClick,
+  isSelectionMode,
+  isLoading,
+  isMobile,
+  selectedLocation,
+  onToggleSelectionMode,
+  onCoordsChange,
+}: {
+  onMapClick?: (lat: number, lon: number) => void
+  isSelectionMode: boolean
+  isLoading: boolean
+  isMobile: boolean
+  selectedLocation: { lat: number; lon: number } | null
+  onToggleSelectionMode?: () => void
+  onCoordsChange: (coords: { lat: number; lon: number } | null) => void
+}) {
+  const { map, isLoaded } = useMap()
+  // Track last click coordinates to avoid double-panning when click originated from the map
+  const lastClickCoordsRef = useRef<{ lat: number; lon: number } | null>(null)
+
+  // Handle map clicks
+  useEffect(() => {
+    if (!map || !isLoaded || !onMapClick) return
+
+    const handleClick = (event: MapMouseEvent) => {
+      // On mobile: always handle clicks (no selection mode needed)
+      // On desktop: only handle clicks when in selection mode
+      if (!isMobile && !isSelectionMode) return
+
+      const lat = event.lngLat.lat
+      const lon = event.lngLat.lng
+
+      // Track that this location came from a map click
+      lastClickCoordsRef.current = { lat, lon }
+
+      // Update coordinates for MapHelpMenu
+      onCoordsChange({ lat, lon })
+
+      // Call the parent handler to fetch data
+      onMapClick(lat, lon)
+
+      // Exit selection mode after selecting
+      if (onToggleSelectionMode) {
+        onToggleSelectionMode()
+      }
+    }
+
+    map.on('click', handleClick)
+
+    return () => {
+      map.off('click', handleClick)
+    }
+  }, [map, isLoaded, onMapClick, isSelectionMode, isMobile, onToggleSelectionMode, onCoordsChange])
+
+  // Pan to selectedLocation when it changes from an external source (e.g., search)
+  useEffect(() => {
+    if (!map || !isLoaded) return
+
+    if (selectedLocation) {
+      // Only pan if the location was NOT set via a map click
+      const isFromMapClick =
+        lastClickCoordsRef.current !== null &&
+        lastClickCoordsRef.current.lat === selectedLocation.lat &&
+        lastClickCoordsRef.current.lon === selectedLocation.lon
+
+      if (!isFromMapClick && map.loaded()) {
+        map.easeTo({
+          center: [selectedLocation.lon, selectedLocation.lat],
+          duration: 800,
+          essential: true,
+        })
+      }
+
+      // Update coordinates for MapHelpMenu display
+      onCoordsChange({ lat: selectedLocation.lat, lon: selectedLocation.lon })
+    } else {
+      onCoordsChange(null)
+    }
+
+    // Reset last click ref so subsequent external changes pan correctly
+    lastClickCoordsRef.current = null
+  }, [map, isLoaded, selectedLocation, onCoordsChange])
+
+  // Cursor management
+  useEffect(() => {
+    if (!map) return
+
+    const canvas = map.getCanvas()
+    if (isSelectionMode) {
+      canvas.style.cursor = 'crosshair'
+    } else if (isLoading) {
+      canvas.style.cursor = 'wait'
+    } else {
+      canvas.style.cursor = ''
+    }
+  }, [map, isSelectionMode, isLoading])
+
+  // Keyboard navigation: Enter key triggers click at map center
+  useEffect(() => {
+    if (!map || !onMapClick) return
+
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Enter') {
+        const center = map.getCenter()
+        onMapClick(center.lat, center.lng)
+      }
+    }
+
+    const container = map.getContainer()
+    container.addEventListener('keydown', handleKeyDown)
+
+    return () => {
+      container.removeEventListener('keydown', handleKeyDown)
+    }
+  }, [map, onMapClick])
+
+  return null
+}
+
 export const SSTMap = memo(function SSTMap({
   onMapClick,
   initialCenter = [5, 55], // North Sea default
@@ -28,284 +149,59 @@ export const SSTMap = memo(function SSTMap({
   isSelectionMode = false,
   onToggleSelectionMode,
 }: SSTMapProps) {
-  // Detect mobile viewport (< 640px = Tailwind's sm breakpoint)
   const isMobile = useMediaQuery('(max-width: 639px)')
-
-  const mapContainer = useRef<HTMLDivElement>(null)
-  const map = useRef<MapLibreMap | null>(null)
-  const [isMapLoaded, setIsMapLoaded] = useState(false)
-  const marker = useRef<maplibregl.Marker | null>(null)
   const [selectedCoords, setSelectedCoords] = useState<{ lat: number; lon: number } | null>(null)
 
-  // Initialize map
-  useEffect(() => {
-    if (!mapContainer.current || map.current) return
-
-    // Use MapLibre demo tiles
-    map.current = new maplibregl.Map({
-      container: mapContainer.current,
-      style: 'https://demotiles.maplibre.org/style.json', // MapLibre demo style
-      center: initialCenter,
-      zoom: initialZoom,
-      pitchWithRotate: false, // Disable pitch control
-      dragRotate: false, // Disable rotation with right-click
-    })
-
-    // Add navigation controls
-    map.current.addControl(new maplibregl.NavigationControl(), 'top-right')
-
-    // Mark map as loaded
-    map.current.on('load', () => {
-      setIsMapLoaded(true)
-    })
-
-    // Log any map errors
-    map.current.on('error', (e) => {
-      console.error('Map error:', e)
-    })
-
-    // Cleanup
-    return () => {
-      map.current?.remove()
-      map.current = null
-    }
-  }, []) // Only run once on mount
-
-  // Handle map clicks in selection mode
-  useEffect(() => {
-    if (!map.current || !onMapClick || !isMapLoaded) return
-
-    const handleClick = (e: maplibregl.MapMouseEvent) => {
-      // On mobile: always handle clicks (no selection mode needed)
-      // On desktop: only handle clicks when in selection mode
-      if (!isMobile && !isSelectionMode) return
-
-      const lat = e.lngLat.lat
-      const lon = e.lngLat.lng
-
-      // Update selected coordinates
-      setSelectedCoords({ lat, lon })
-
-      // Call the parent handler to fetch data
-      onMapClick(lat, lon)
-
-      // Exit selection mode after selecting
-      if (onToggleSelectionMode) {
-        onToggleSelectionMode()
-      }
-
-      // Update marker position - set position immediately, animate styles
-      if (marker.current) {
-        const element = marker.current.getElement()
-        const newLngLat: [number, number] = [lon, lat]
-
-        // Set position immediately (not in RAF to avoid delay)
-        marker.current.setLngLat(newLngLat)
-
-        // Animate visibility with RAF
-        requestAnimationFrame(() => {
-          element.style.opacity = '1' // Fade in
-          element.style.transform = 'scale(1)' // No bounce, just appear
-        })
-      } else {
-        console.warn('Marker not available for click interaction')
-      }
-    }
-
-    map.current.on('click', handleClick)
-
-    return () => {
-      map.current?.off('click', handleClick)
-    }
-  }, [onMapClick, isMapLoaded, isSelectionMode, onToggleSelectionMode, isMobile])
-
-  // Create marker once when map loads
-  useEffect(() => {
-    if (!map.current || !isMapLoaded || marker.current) return
-
-    // Create marker element with Lucide icon
-    const el = document.createElement('div')
-    el.className = 'map-marker'
-    el.innerHTML = renderToString(
-      <MapPin className="w-8 h-8 text-cyan-600 drop-shadow-lg" fill="white" strokeWidth={2} />
-    )
-    el.style.cursor = 'pointer'
-    el.style.width = '32px'
-    el.style.height = '32px'
-    el.style.display = 'flex'
-    el.style.alignItems = 'center'
-    el.style.justifyContent = 'center'
-    // Use opacity for GPU acceleration
-    el.style.transition = 'opacity 0.2s ease'
-    el.style.willChange = 'opacity' // Hint for browser optimization
-    el.style.opacity = '0' // Start invisible for smooth fade-in
-    el.style.pointerEvents = 'none' // Don't block map interactions
-
-    // Initialize marker (hidden initially) with bottom anchor
-    marker.current = new maplibregl.Marker({
-      element: el,
-      anchor: 'bottom' // Anchor at bottom so pin points to location
-    })
-      .setLngLat([0, 0])
-      .addTo(map.current)
-    const markerEl = marker.current.getElement()
-    markerEl.style.opacity = '0'
-
-    return () => {
-      if (marker.current) {
-        marker.current.remove()
-        marker.current = null
-      }
-    }
-  }, [isMapLoaded])
-
-  // Pan map to new center when initialCenter changes (but don't reinitialize)
-  useEffect(() => {
-    if (!map.current) return
-    // eslint-disable-next-line @typescript-eslint/no-unnecessary-condition
-    if (!initialCenter) return
-
-    // Only pan if map is already initialized
-    if (map.current.loaded()) {
-      map.current.easeTo({
-        center: initialCenter,
-        duration: 800,
-        essential: true
-      })
-    }
-  }, [initialCenter])
-
-  // Update marker position when selectedLocation changes
-  useEffect(() => {
-    if (!marker.current || !map.current) return
-    if (!isMapLoaded) return // Wait for map to be fully loaded
-
-    if (selectedLocation) {
-      const element = marker.current.getElement()
-      const newLngLat: [number, number] = [selectedLocation.lon, selectedLocation.lat]
-
-      // Set marker position
-      marker.current.setLngLat(newLngLat)
-
-      // Show marker with animation
-      requestAnimationFrame(() => {
-        element.style.opacity = '1'
-      })
-
-      // Only pan map if the location was NOT set via map click
-      // (map click already pans in the click handler)
-      // We can detect this by checking if selectedCoords matches selectedLocation
-      const isFromMapClick =
-        selectedCoords !== null &&
-        selectedCoords.lat === selectedLocation.lat &&
-        selectedCoords.lon === selectedLocation.lon
-
-      if (!isFromMapClick && map.current.loaded()) {
-        map.current.easeTo({
-          center: newLngLat,
-          duration: 800,
-          essential: true
-        })
-      }
-
-      // Update selectedCoords to reflect the current location
-      // This ensures MapHelpMenu displays the correct coordinates
-      setSelectedCoords({ lat: selectedLocation.lat, lon: selectedLocation.lon })
-    } else {
-      // Hide marker when selection is cleared
-      const element = marker.current.getElement()
-      requestAnimationFrame(() => {
-        element.style.opacity = '0'
-      })
-      // Clear selected coordinates
-      setSelectedCoords(null)
-    }
-  }, [selectedLocation, isMapLoaded])
-
-  // Update cursor style based on selection mode
-  useEffect(() => {
-    if (!mapContainer.current) return
-
-    if (isSelectionMode) {
-      mapContainer.current.style.cursor = 'crosshair'
-    } else {
-      mapContainer.current.style.cursor = isLoading ? 'wait' : 'grab'
-    }
-  }, [isSelectionMode, isLoading])
-
-  // Keyboard navigation support
-  useEffect(() => {
-    if (!map.current) return
-
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Allow screen readers to announce map interactions
-      if (e.key === 'Enter' && map.current) {
-        const center = map.current.getCenter()
-        if (onMapClick) {
-          onMapClick(center.lat, center.lng)
-        }
-      }
-    }
-
-    const container = mapContainer.current
-    container?.addEventListener('keydown', handleKeyDown)
-
-    return () => {
-      container?.removeEventListener('keydown', handleKeyDown)
-    }
-  }, [onMapClick])
+  const handleCoordsChange = useCallback(
+    (coords: { lat: number; lon: number } | null) => {
+      setSelectedCoords(coords)
+    },
+    []
+  )
 
   return (
-    <div style={{ width: '100%', height: '100%', position: 'relative' }}>
+    <div className="relative w-full h-full">
+      <Map
+        center={initialCenter}
+        zoom={initialZoom}
+        pitchWithRotate={false}
+        dragRotate={false}
+      >
+        <MapControls position="top-right" showZoom />
+
+        <MapInteractionHandler
+          onMapClick={onMapClick}
+          isSelectionMode={isSelectionMode}
+          isLoading={isLoading}
+          isMobile={isMobile}
+          selectedLocation={selectedLocation}
+          onToggleSelectionMode={onToggleSelectionMode}
+          onCoordsChange={handleCoordsChange}
+        />
+
+        {selectedLocation && (
+          <MapMarker
+            longitude={selectedLocation.lon}
+            latitude={selectedLocation.lat}
+          >
+            <MarkerContent>
+              <div className="h-4 w-4 rounded-full border-2 border-white bg-red-500 shadow-lg" />
+            </MarkerContent>
+          </MapMarker>
+        )}
+      </Map>
+
+      {/* MapHelpMenu overlay - desktop only */}
       <div
-        ref={mapContainer}
-        role="application"
-        aria-label="Interactive map for selecting dive locations"
-        tabIndex={0}
-        style={{
-          position: 'absolute',
-          top: 0,
-          bottom: 0,
-          left: 0,
-          right: 0,
-        }}
-      />
-      {!isMapLoaded && (
-        <div
-          style={{
-            position: 'absolute',
-            top: 0,
-            bottom: 0,
-            left: 0,
-            right: 0,
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'center',
-            backgroundColor: 'rgba(15, 23, 42, 0.5)',
-            zIndex: 50,
-          }}
-        >
-          <div style={{ color: 'white', fontSize: '1.125rem' }}>Loading map...</div>
-        </div>
-      )}
-      {isMapLoaded && (
-        <div
-          className="hidden md:block"
-          style={{
-            position: 'absolute',
-            bottom: '1rem',
-            left: '1rem',
-            zIndex: 10,
-          }}
-        >
-          <MapHelpMenu
-            selectedCoords={selectedCoords}
-            isLoading={isLoading}
-            isSelectionMode={isSelectionMode}
-            onToggleSelectionMode={onToggleSelectionMode || (() => {})}
-          />
-        </div>
-      )}
+        className="hidden md:block absolute bottom-4 left-4 z-10"
+      >
+        <MapHelpMenu
+          selectedCoords={selectedCoords}
+          isLoading={isLoading}
+          isSelectionMode={isSelectionMode}
+          onToggleSelectionMode={onToggleSelectionMode || (() => {})}
+        />
+      </div>
     </div>
   )
 })
